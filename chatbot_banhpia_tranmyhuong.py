@@ -1,6 +1,5 @@
 import os
 import httpx
-import numpy as np
 from fastapi import FastAPI, Request
 from openai import AsyncOpenAI
 
