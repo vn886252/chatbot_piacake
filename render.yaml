@@ -5,7 +5,7 @@ services:
     plan: free
     region: singapore
     buildCommand: pip install -r requirements.txt
-    startCommand: gunicorn -k uvicorn.workers.UvicornWorker chatbot_banhpia_tranmyhuong:app --host 0.0.0.0 --port $PORT
+    startCommand: gunicorn -k uvicorn.workers.UvicornWorker chatbot_banhpia_tranmyhuong:app --bind 0.0.0.0 --port $PORT
     healthCheckPath: /webhook
     envVars:
       - key: OPENAI_API_KEY
