@@ -1,4 +1,6 @@
 import os
+import time
+import asyncio
 import httpx
 from fastapi import FastAPI, Request
 from openai import AsyncOpenAI
@@ -7,36 +9,34 @@ from openai import AsyncOpenAI
 VERIFY_TOKEN = "1234"
 FACEBOOK_ACCESS_TOKEN = os.getenv("FACEBOOK_ACCESS_TOKEN", "")
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
-
-# Telegram (để nhận thông báo + owner "vào chat")
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
-TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")  # ID chat của bạn (owner)
+TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
 
 app = FastAPI()
-
-# OpenAI client
 openai_client = AsyncOpenAI(api_key=OPENAI_API_KEY)
 
-# === CONVERSATION HISTORY (in-memory) ===
+# === STATE ===
 CONVERSATIONS: dict[str, list[dict]] = {}
 MAX_HISTORY = 10
-
-# === OWNER IN CHAT ===
-# Khi bot không hiểu → owner được thông báo → owner "vào chat" → bot KHÔNG auto-reply
-# Owner xử lý xong → gọi /release-owner → bot tiếp nhận lại
-# Key: sender_id (Facebook), Value: True/False
 OWNER_IN_CHAT: dict[str, bool] = {}
+LAST_CUSTOMER_MSG: dict[str, float] = {}  # ⏰ time của lần khách nhắn cuối
+
+# Timeout: 5 phút
+TIMEOUT_SECONDS = 5 * 60
+
+# Từ khóa "xong"
+DONE_KEYWORDS = ["cảm ơn", "ok", "dạ", "vâng", "được", "thật sự", "bye", "tạm biệt", "ok nhé", "dạ được"]
 
 
-# === SYSTEM PROMPT ===
+# === SYSTEM PROMPT (giữ nguyên code cũ của bạn) ===
 SYSTEM_PROMPT = """\
-Bạn là chatbot bán hàng cho shop **Bánh Pia** thương hiệu **Trần Mỹ Hương**, bánh pía được làm theo hương vị xưa nhất, nhà làm với nguyên liệu quê, đã được cấp phép vệ sinh an toàn thực phẩm, và có đăng ký thương hiệu.
+Bạn là chatbot bán hàng cho shop **Bánh Pía** thương hiệu **Trần Mỹ Hương**, bánh pía được làm theo hương vị xưa nhất, nhà làm với nguyên liệu quê, đã được cấp phép vệ sinh an toàn thực phẩm, và có đăng ký thương hiệu.
 
 ## KIẾN THỨC SẢN PHẨM
 - Bánh pia 1 cây: **35.000đ**
 - Combo 3 cây: **100.000đ** (tiết kiệm 5.000đ so với mua lẻ)
 - Shop phục vụ: freeship với combo 3 cây trở đi.
-- Bánh pía 1 cây có 4 cái và trọng lượng 4 cái gần 500gr.
+- Bánh pía 1 cây có 4 cái và trọng lượng 4 cái gần 400gr. Hiện có 3 mùi đang bán chạy là bánh pía đậu kim sa, môn kim sa, đậu mứt hành lá.
 - Giao hàng: 1-4 ngày làm việc
 - Thanh toán: COD (nhận hàng trả tiền) hoặc chuyển khoản
 
@@ -119,13 +119,10 @@ Bot: Không có gì! 😊 Cần gì thêm cứ nhắn nhé.
 """
 
 
-# === GỌI GPT-4O MINI ===
+# === GPT ===
 async def get_bot_response(sender_id: str, user_text: str) -> tuple[str, str]:
-    """Gọi GPT-4o mini. Returns (bot_text, notify_tag)."""
-
     history = CONVERSATIONS.get(sender_id, [])
     history.append({"role": "user", "content": user_text})
-
     if len(history) > MAX_HISTORY:
         history = history[-MAX_HISTORY:]
     CONVERSATIONS[sender_id] = history
@@ -133,17 +130,12 @@ async def get_bot_response(sender_id: str, user_text: str) -> tuple[str, str]:
     try:
         response = await openai_client.chat.completions.create(
             model="gpt-4o-mini",
-            messages=[
-                {"role": "system", "content": SYSTEM_PROMPT},
-                *history,
-            ],
+            messages=[{"role": "system", "content": SYSTEM_PROMPT}, *history],
             max_tokens=200,
             temperature=0.3,
         )
-
         bot_text = response.choices[0].message.content.strip()
 
-        # Parse NOTIFY tag
         notify_tag = "NONE"
         if "[NOTIFY:ORDER]" in bot_text:
             notify_tag = "ORDER"
@@ -152,10 +144,8 @@ async def get_bot_response(sender_id: str, user_text: str) -> tuple[str, str]:
             notify_tag = "CONFUSED"
             bot_text = bot_text.replace("[NOTIFY:CONFUSED]", "").strip()
         elif "[NOTIFY:NONE]" in bot_text:
-            notify_tag = "NONE"
             bot_text = bot_text.replace("[NOTIFY:NONE]", "").strip()
 
-        # Lưu vào history
         CONVERSATIONS[sender_id].append({"role": "assistant", "content": bot_text})
         if len(CONVERSATIONS[sender_id]) > MAX_HISTORY:
             CONVERSATIONS[sender_id] = CONVERSATIONS[sender_id][-MAX_HISTORY:]
@@ -163,20 +153,14 @@ async def get_bot_response(sender_id: str, user_text: str) -> tuple[str, str]:
         return bot_text, notify_tag
 
     except Exception as e:
-        print(f"GPT API error: {e}")
-        return (
-            "Xin lỗi, bot đang bận. 🙏\n"
-            "💰 35.000đ/cây | 100.000đ/combo 3 cây\n"
-            "📍 27 Lê Lợi, Sóc Trăng",
-            "NONE",
-        )
+        print(f"GPT error: {e}")
+        return "Xin lỗi, bot đang bận. 🙏", "NONE"
 
 
-# === GỬI TELEGRAM (thông báo cho owner) ===
-async def send_telegram(message: str):
-    """Gửi thông báo Telegram cho owner."""
+# === GỬI TELEGRAM (có nút "✅ Xong") ===
+async def send_telegram(message: str, sender_id: str = ""):
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
-        print("⚠️  TELEGRAM_BOT_TOKEN hoặc TELEGRAM_CHAT_ID chưa cấu hình!")
+        print("⚠️ Telegram chưa cấu hình")
         return
 
     url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
@@ -186,13 +170,25 @@ async def send_telegram(message: str):
         "parse_mode": "HTML",
         "disable_web_page_preview": True,
     }
+
+    # ⚡ Nếu có sender_id → thêm nút "✅ Xong"
+    if sender_id:
+        payload["reply_markup"] = {
+            "inline_keyboard": [
+                [
+                    {
+                        "text": "✅ Xong – Bot tiếp nhận lại",
+                        "callback_data": f"release:{sender_id}",
+                    }
+                ]
+            ]
+        }
+
     try:
         async with httpx.AsyncClient(timeout=10) as client:
-            resp = await client.post(url, json=payload)
-            if resp.status_code != 200:
-                print(f"Telegram API error: {resp.status_code} {resp.text}")
+            await client.post(url, json=payload)
     except Exception as e:
-        print(f"Telegram send error: {e}")
+        print(f"Telegram error: {e}")
 
 
 # === GỬI FACEBOOK ===
@@ -209,17 +205,67 @@ async def send_facebook_message(recipient_id: str, message: str):
     async with httpx.AsyncClient(timeout=10) as client:
         resp = await client.post(url, json=payload, headers=headers)
         if resp.status_code != 200:
-            print(f"FB API error: {resp.status_code} {resp.text}")
+            print(f"FB error: {resp.status_code} {resp.text}")
 
 
-# === WEBHOOK ROUTES ===
+# === RELEASE OWNER (1 hàm dùng chung) ===
+async def release_owner(sender_id: str, reason: str):
+    """
+    1 hàm release dùng cho TẤT CẢ cách:
+    - timeout
+    - khách nói "cảm ơn"
+    - bạn bấm nút "✅ Xong"
+    """
+    if not OWNER_IN_CHAT.get(sender_id, False):
+        return
+
+    OWNER_IN_CHAT[sender_id] = False
+    CONVERSATIONS.pop(sender_id, None)
+    LAST_CUSTOMER_MSG.pop(sender_id, None)
+
+    print(f"🔓 Release {sender_id} ({reason})")
+    await send_telegram(
+        f"✅ <b>RELEASE</b>\n"
+        f"👤 Khách: <code>{sender_id}</code>\n"
+        f"📝 Lý do: {reason}\n"
+        f"🤖 Bot tiếp nhận lại."
+    )
+
+
+# === ⏰ TIMEOUT CHECKER (chạy nền) ===
+async def timeout_checker():
+    """
+    Chạy mỗi 30 giây.
+    Nếu owner "vào chat" mà khách im lặng > 5 phút → tự release.
+    """
+    while True:
+        await asyncio.sleep(30)
+        now = time.time()
+
+        for sender_id, is_owner in list(OWNER_IN_CHAT.items()):
+            if not is_owner:
+                continue
+
+            last_msg = LAST_CUSTOMER_MSG.get(sender_id, 0)
+
+            if now - last_msg > TIMEOUT_SECONDS:
+                await release_owner(sender_id, "⏰ Timeout 5 phút (khách im lặng)")
+
+
+# === KHỞI ĐỘNG ===
+@app.on_event("startup")
+async def startup():
+    # Chạy timeout checker nền
+    asyncio.create_task(timeout_checker())
+    print("🚀 App chạy. Timeout checker hoạt động.")
+
+
+# === FACEBOOK WEBHOOK ===
 @app.get("/webhook")
 async def verify_webhook(request: Request):
     params = request.query_params
-    if (
-        params.get("hub.mode") == "subscribe"
-        and params.get("hub.verify_token") == VERIFY_TOKEN
-    ):
+    if (params.get("hub.mode") == "subscribe"
+            and params.get("hub.verify_token") == VERIFY_TOKEN):
         return params.get("hub.challenge")
     return "Verification failed"
 
@@ -238,99 +284,106 @@ async def handle_webhook(request: Request):
                 if not user_text:
                     continue
 
-                # ⚡ OWNER ĐANG "VÀO CHAT" → bot KHÔNG auto-reply
+                # ⏰ LUÔN ghi thời gian khách nhắn (reset timer)
+                LAST_CUSTOMER_MSG[sender_id] = time.time()
+
+                # ⚡ OWNER ĐANG "VÀO CHAT"
                 if OWNER_IN_CHAT.get(sender_id, False):
-                    print(f"⏸️  Owner đang xử lý {sender_id}, bot bỏ qua.")
+                    # 🤔 Khách nói từ "xong"?
+                    text_lower = user_text.lower().strip()
+                    is_done = any(
+                        text_lower == kw or text_lower.endswith(kw)
+                        for kw in DONE_KEYWORDS
+                    )
+
+                    if is_done:
+                        # Cách 3: khách nói xong → release
+                        await release_owner(sender_id, f'💬 Khách nói: "{user_text}"')
+                    # Bot vẫn im lặng (bạn tự xử lý)
                     continue
 
-                # Gọi GPT
+                # === BOT XỬ LÝ BÌNH THƯỜNG ===
                 bot_text, notify_tag = await get_bot_response(sender_id, user_text)
 
-                # === XỬ LÝ THEO TAG ===
-
                 if notify_tag == "ORDER":
-                    # 📢 TELEGRAM: Đơn hàng mới
                     await send_telegram(
                         f"🛒 <b>ĐƠN HÀNG MỚI</b>\n"
                         f"━━━━━━━━━━━━━━━━\n"
-                        f"👤 Khách FB: <code>{sender_id}</code>\n"
-                        f"💬 Khách nói: <i>{user_text}</i>\n"
-                        f"📝 Bot đã trả: <i>{bot_text}</i>\n"
-                        f"━━━━━━━━━━━━━━━━\n"
-                        f"✅ Bot đã tự xác nhận với khách."
+                        f"👤 FB: <code>{sender_id}</code>\n"
+                        f"💬 Khách: <i>{user_text}</i>\n"
+                        f"📝 Bot: <i>{bot_text}</i>",
+                        sender_id,  # ← không cần nút "Xong" cho đơn hàng
                     )
-                    # Bot vẫn auto-reply (xác nhận đơn cho khách)
                     await send_facebook_message(sender_id, bot_text)
 
                 elif notify_tag == "CONFUSED":
-                    # 📢 TELEGRAM: Bot không hiểu → nhờ owner vào chat
+                    # 📢 Nhờ bạn vào + có nút "✅ Xong"
                     await send_telegram(
-                        f"❓ <b>BOT KHÔNG HIỂU – CẦN BẠN XỬ LÝ</b>\n"
+                        f"❓ <b>BOT KHÔNG HIỂU – CẦN BẠN</b>\n"
                         f"━━━━━━━━━━━━━━━━\n"
-                        f"👤 Khách FB: <code>{sender_id}</code>\n"
+                        f"👤 FB: <code>{sender_id}</code>\n"
                         f"💬 Khách nói: <i>{user_text}</i>\n"
                         f"━━━━━━━━━━━━━━━━\n"
-                        f"⚠️ Bot đã dừng auto-reply cho khách này.\n"
-                        f"👉 Bạn trả lời khách trực tiếp qua Facebook.\n"
-                        f"👉 Xong rồi gọi: <code>POST /release-owner?sender_id={sender_id}</code>"
+                        f"⚠️ Bot dừng auto-reply.\n"
+                        f"👉 Bạn trả lời khách qua Facebook.\n"
+                        f"👉 Xong → bấm nút ✅ bên dưới HOẶC chờ 5 phút (tự release).",
+                        sender_id,  # ⚡ Có nút "✅ Xong"
                     )
-                    # ⚡ Đánh dấu owner "vào chat" → bot KHÔNG auto-reply nữa
                     OWNER_IN_CHAT[sender_id] = True
-                    # Bot KHÔNG gửi gì cho khách (owner tự xử lý)
+                    # Bot IM LẶNG (không gửi gì cho khách)
 
                 else:
-                    # NOTIFY:NONE → bot auto-reply bình thường
                     await send_facebook_message(sender_id, bot_text)
-
-            elif "postback" in msg:
-                pass
 
     return {"status": "ok"}
 
 
-# === RELEASE OWNER (owner xử lý xong → bot tiếp nhận lại) ===
-@app.post("/release-owner")
-async def release_owner(request: Request):
+# === TELEGRAM WEBHOOK (nhận nút "✅ Xong") ===
+@app.post("/telegram-webhook")
+async def telegram_webhook(request: Request):
     """
-    Owner gọi endpoint này khi đã xử lý xong với khách.
-    Cách gọi:
-      POST /release-owner?sender_id=123456789
-    Hoặc:
-      POST /release-owner  body: {"sender_id": "123456789"}
+    Telegram gọi đây khi bạn bấm nút inline.
     """
-    # Lấy sender_id từ query params hoặc body
-    sender_id = request.query_params.get("sender_id", "")
+    data = await request.json()
 
+    if "callback_query" in data:
+        cb = data["callback_query"]
+        cb_data = cb.get("data", "")
+
+        if cb_data.startswith("release:"):
+            sender_id = cb_data.split("release:", 1)[1]
+            await release_owner(sender_id, "✅ Bạn bấm nút Xong trong Telegram")
+
+            # Xác nhận cho bạn
+            url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/answerCallbackQuery"
+            async with httpx.AsyncClient(timeout=5) as client:
+                await client.post(url, json={
+                    "callback_query_id": cb["id"],
+                    "text": "✅ Bot tiếp nhận lại!",
+                })
+
+    return {"ok": True}
+
+
+# === MANUAL RELEASE (còn giữ, phòng trường hợp) ===
+@app.post("/release-owner")
+async def release_owner_manual(request: Request):
+    sender_id = request.query_params.get("sender_id", "")
     if not sender_id:
         try:
             body = await request.json()
             sender_id = body.get("sender_id", "")
-        except Exception:
+        except:
             pass
-
-    if not sender_id:
-        return {"error": "Thiếu sender_id"}
-
-    if OWNER_IN_CHAT.get(sender_id, False):
-        OWNER_IN_CHAT[sender_id] = False
-        # Xóa conversation history để bot "nhớ lại" từ đầu
-        CONVERSATIONS.pop(sender_id, None)
-
-        # Thông báo Telegram cho owner
-        await send_telegram(
-            f"✅ <b>ĐÃ RELEASE</b>\n"
-            f"👤 Khách: <code>{sender_id}</code>\n"
-            f"🤖 Bot tiếp nhận lại từ bây giờ."
-        )
-        return {"status": "released", "sender_id": sender_id}
-    else:
-        return {"status": "not_in_chat", "sender_id": sender_id}
+    if sender_id:
+        await release_owner(sender_id, "🔧 Manual release")
+        return {"status": "released"}
+    return {"error": "Thiếu sender_id"}
 
 
-# === CHECK OWNER STATUS (xem ai đang được owner xử lý) ===
+# === CHECK STATUS ===
 @app.get("/owner-status")
 async def owner_status():
-    """Xem danh sách khách mà owner đang xử lý."""
     active = {k: v for k, v in OWNER_IN_CHAT.items() if v}
     return {"owner_in_chat": active, "count": len(active)}
 
@@ -341,6 +394,6 @@ async def health():
     return {
         "status": "ok",
         "model": "gpt-4o-mini",
-        "telegram": "configured" if TELEGRAM_BOT_TOKEN else "NOT configured",
-        "owner_in_chat_count": sum(1 for v in OWNER_IN_CHAT.values() if v),
+        "telegram": "OK" if TELEGRAM_BOT_TOKEN else "NOT configured",
+        "owner_in_chat": sum(1 for v in OWNER_IN_CHAT.values() if v),
     }
