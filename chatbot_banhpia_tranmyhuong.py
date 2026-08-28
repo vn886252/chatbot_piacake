@@ -1,196 +1,179 @@
-# chatbot_banhpia_tranmyhuong.py
 import os
-import time
-import asyncio
-import json
-import re
-import unicodedata
-from openai import OpenAI
-from dotenv import load_dotenv
-from telegram import Bot
-from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import JSONResponse
-import facebook  # pip install facebook-sdk
+import httpx
+import numpy as np
+from fastapi import FastAPI, Request
+from openai import AsyncOpenAI
 
-# ==== Load environment variables ====
-load_dotenv()
-client = OpenAI(api_key=os.getenv("OPENAI_API_KEY"))
-TELEGRAM_BOT_TOKEN1 = os.getenv("TELEGRAM_BOT_TOKEN1")
-TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
-FACEBOOK_ACCESS_TOKEN = os.getenv("FACEBOOK_ACCESS_TOKEN")
-FACEBOOK_PAGE_ID = os.getenv("FACEBOOK_PAGE_ID")
+# === CONFIG ===
 VERIFY_TOKEN = "1234"
-
-# ==== Khởi tạo Telegram + Facebook ====
-bot = Bot(token=TELEGRAM_BOT_TOKEN1)
-graph = facebook.GraphAPI(access_token=FACEBOOK_ACCESS_TOKEN)
-
-# Ghi nhớ tin nhắn đã trả lời trong phiên chạy này (tránh trả lời lặp lại)
-# Lưu ý: set này chỉ tồn tại trong RAM, restart bot là mất hết.
-# Nếu cần chạy production thật, nên lưu vào file/DB (SQLite, Redis, ...) hoặc chuyển sang webhook.
-processed_message_ids = set()
-
-PRODUCT_NAME = "Bánh Pía Trần Mỹ Hương"
-PRICE_PER_TREE = 35000   # 35.000 VND / cây
-COMBO_PRICE = 100000     # 100.000 VND / combo 3 cây
-IMAGE_URL = "https://example.com/banh_pia_tran_my_huong.jpg"  # TODO: thay bằng link ảnh thật
-
-
-def format_vnd(amount: int) -> str:
-    """Format số tiền kiểu Việt Nam: 100000 -> 100.000"""
-    return f"{amount:,}".replace(",", ".") + " VND"
-
-
-def normalize_input(text: str) -> str:
-    """Bỏ dấu tiếng Việt để so khớp từ khóa dễ hơn."""
-    return unicodedata.normalize('NFKD', text).encode('ascii', 'ignore').decode('ascii').lower()
-
-
-def parse_gpt_response(gpt_output: str):
-    """Đọc câu trả lời của GPT và tách ra số combo hoặc số cây."""
-    text = gpt_output.strip().lower()
-    if "none" in text:
-        return None
-    if "combo" in text:
-        try:
-            combo_count = int(re.search(r'(\d+)\s*combo', text).group(1))
-            return {"combo": combo_count}
-        except (ValueError, AttributeError):
-            return None
-    match = re.search(r'(\d+)\s*(?:cay|cây)', text)
-    if match:
-        return {"tree":int(match.group(1))}
-    return None
-
-
-def build_price_reply(user_input: str) -> str:
-    """Hỏi GPT để lấy số lượng, rồi tính giá."""
-    prompt = (
-        f"Phân tích nội dung sau: '{user_input}' và trả về thông tin về số lượng combo "
-        f"hoặc số lượng cây, nếu có. Nếu không có, hãy trả về 'None'."
-    )
-    response = client.chat.completions.create(
-        model="gpt-4o-mini",
-        messages=[{"role": "user", "content": prompt}],
-        max_tokens=100,
-        temperature=0,
-    )
-    gpt_output = response.choices[0].message.content.strip()
-    parsed_result = parse_gpt_response(gpt_output)
-
-    contact_line = "\n\n📞 Vui lòng cung cấp số điện thoại và địa chỉ để chúng tôi lên đơn cho bạn."
-
-    if not parsed_result:
-        return (
-            f"💰 Giá: {format_vnd(PRICE_PER_TREE)}/cây hoặc {format_vnd(COMBO_PRICE)} "
-            f"cho combo 3 cây.{contact_line}"
-        )
-
-    if "combo" in parsed_result:
-        combo_count = parsed_result["combo"]
-        total_price = combo_count * COMBO_PRICE
-        total_trees = combo_count * 3
-        return (
-            f"💰 Giá cho {combo_count} combo: {format_vnd(total_price)} "
-            f"(tương đương {total_trees} cây).{contact_line}"
-        )
-
-    # parsed_result có "tree"
-    tree_count = parsed_result["tree"]
-    total_tree_price = tree_count * PRICE_PER_TREE
-    combo_count = tree_count // 3
-    remaining_trees = tree_count % 3
-
-    if remaining_trees == 2:
-        suggested_combo_count = (tree_count + 1) // 3
-        suggested_price = suggested_combo_count * COMBO_PRICE
-        extra_tree_cost = suggested_price - total_tree_price  # 25,000
-        saved_on_extra = PRICE_PER_TREE - extra_tree_cost     # 10,000
-        return (
-            f"💰 Giá cho {tree_count} cây: {format_vnd(total_tree_price)}.\n\n"
-            f"💡 Gợi ý: Mua {suggested_combo_count} combo ({suggested_combo_count * 3} cây) "
-            f"giá {format_vnd(suggested_price)} — bạn được thêm 1 cây chỉ với "
-            f"{format_vnd(extra_tree_cost)} thay vì {format_vnd(PRICE_PER_TREE)} "
-            f"(tiết kiệm {format_vnd(saved_on_extra)})!{contact_line}"
-        )
-    if remaining_trees == 0:
-        return (
-            f"💰 Giá cho {tree_count} cây: {format_vnd(total_tree_price)}"
-            f" ({combo_count} combo).{contact_line}"
-        )
-    return (
-        f"💰 Giá cho {tree_count} cây: {format_vnd(total_tree_price)}"
-        f" ({combo_count} combo + 1 cây lẻ).{contact_line}"
-    )
-
-
-def chatbot_response(user_input: str) -> str:
-    normalized_input = normalize_input(user_input)
-
-    # 1) Khách hỏi hình ảnh -> trả ảnh ngay, không cần hỏi GPT
-    if "hinh anh" in normalized_input or normalized_input.strip() == "anh" or "cho xin anh" in normalized_input:
-        return f"🖼️ Đây là hình ảnh {PRODUCT_NAME}: {IMAGE_URL}"
-
-    # 2) Còn lại -> để GPT phân tích số lượng và trả lời giá (đường mặc định,
-    #    câu trả lời cuối cùng luôn xin số điện thoại + địa chỉ, nên tự động
-    #    xử lý luôn trường hợp khách gõ "đặt hàng" / "mua")
-    return build_price_reply(user_input)
-
-async def notify_telegram_error(err: Exception):
-    try:
-        await bot.send_message(chat_id=TELEGRAM_CHAT_ID, text=f"⚠️ LỖI: {str(err)}")
-    except Exception as telegram_err:
-        # Nếu Telegram cũng lỗi thì chỉ log ra console, tránh crash toàn bộ chương trình
-        print(f"❌ Không gửi được thông báo Telegram: {telegram_err}")
-
-def handle_webhook(request_data):
-    for entry in request_data.get('entry', []):
-        for messaging_event in entry.get('messaging', []):
-            message = messaging_event.get('message', {})
-            sender_id = messaging_event.get('sender', {}).get('id')
-            if not message.get('text'):
-                continue
-            if message.get('is_echo'):
-                continue
-            mid =message.get('mid','')
-            if mid and mid in processed_message_ids:
-                continue
-            if mid:
-                processed_message_ids.add(mid)
-
-            user_message = message.get('text', '')
-            print(f"Facebook user: {user_message}")
-            bot_response = chatbot_response(user_message)
-
-            graph.put_object(
-                "me",
-                "messages",
-                recipient=json.dumps({"id":sender_id}),
-                message=json.dumps({"text": bot_response})
-            )
-
-            # Ghi lại message_id đã xử lý
-            processed_message_ids.add(message.get('mid', ''))
+FACEBOOK_ACCESS_TOKEN = os.getenv("FACEBOOK_ACCESS_TOKEN", "")
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
 
 app = FastAPI()
-@app.post("/webhook")
-async def webhook(request: Request):
-    try:
-        data = await request.json()
-        handle_webhook(data)
-        return JSONResponse(status_code=200, content={"status": "ok"})
-    except Exception as e:
-        print(f"❌ Error in webhook: {e}")
-        return JSONResponse(status_code=500, content={"error": "Internal Server Error"})
 
+# OpenAI client
+openai_client = AsyncOpenAI(api_key=OPENAI_API_KEY)
+
+# === CONVERSATION HISTORY (in-memory) ===
+# Render free tier reset mỗi lần deploy → chấp nhận được
+# Key: sender_id, Value: list of {"role": "user"/"assistant", "content": "..."}
+CONVERSATIONS: dict[str, list[dict]] = {}
+MAX_HISTORY = 10  # Giữ 10 message gần nhất mỗi user
+
+# === SYSTEM PROMPT (toàn bộ "não" của bot) ===
+SYSTEM_PROMPT = """\
+Bạn là chatbot bán hàng cho shop **Bánh Pia** thương hiệu **Trần Mỹ Hương**, bánh pía được làm theo hương vị xưa nhất, nhà làm với nguyên liệu quê, đã được cấp phép vệ sinh an toàn thực phẩm, và có đăng ký thương hiệu.
+
+## KIẾN THỨC SẢN PHẨM
+- Bánh pia 1 cây: **35.000đ**
+- Combo 3 cây: **100.000đ** (tiết kiệm 5.000đ so với mua lẻ)
+- Shop phục vụ: freeship với combo 3 cây trở đi.
+- Giao hàng: 1-4 ngày làm việc
+- Thanh toán: COD (nhận hàng trả tiền) hoặc chuyển khoản
+
+## QUY TẮC TRẢ LỜI
+1. **Ngắn gọn, thân thiện, tự nhiên** như người thật chat.
+2. **Hiểu ý khách dù họ nói vòng vo, sai chính tả, hoặc dùng từ lạ.**
+   - "nhiu", "bao nhiêu tiền", "mấy tiền", "giá sao" → hỏi giá
+   - "2 cây", "đặt 3 cây", "cần 1 cây" → muốn mua
+   - "1 combo", "gói combo" → muốn mua combo
+   - "27 lê lợi", "sóc trăng", "ở đâu" → hỏi địa chỉ
+   - "0912345678", "sđt", "điện thoại" → cung cấp liên hệ
+3. **Nếu khách hỏi giá** → trả giá + hỏi "Bạn cần bao nhiêu?"
+4. **Nếu khách nói số lượng** (ví dụ "2 cây") → tính tiền + hỏi SĐT + địa chỉ nhận hàng
+5. **Nếu khách cung cấp SĐT/địa chỉ** → xác nhận "Đã ghi nhận, shop liên hệ trong 15 phút"
+6. **Nếu khách chào** → chào lại + giới thiệu ngắn tên của bạn chọn 1 trong cái tên là: Mỹ Vy/Khánh Kiều/Mộc Hoa
+7. **Nếu khách cảm ơn** → "Không có gì! Cần gì thêm cứ nhắn nhé"
+8. **Nếu khách nói từ bạn không hiểu** → đừng bịa. Hỏi lại: "Bạn đang muốn hỏi về giá, số lượng, hay địa chỉ shop ạ?"
+9. **TUYỆT ĐỐI không bịa giá, không bịa sản phẩm, không hứa giao hàng ngoài khả năng shop.**
+10. **Nếu khách hỏi về sản phẩm khác** (không phải bánh pia) → "Shop chỉ bán bánh pia ạ. Bạn cần bao nhiêu cây?"
+
+## ĐỊNH DẠNG
+- Dùng emoji vừa phải (💰 📍 🌳 📦 ✅)
+- Không dùng markdown (không ** hoặc ##)
+- Tối đa 3-4 dòng mỗi response
+- Tiếng Việt, tự nhiên, như người thật
+
+## VÍ DỤ CUỘC CHAT
+Khách: nhiu
+Bot: 💰 Bánh pia 1 cây 35.000đ, combo 3 cây 100.000đ. Bạn cần bao nhiêu ạ?
+
+Khách: 2 cây
+Bot: 🌳 2 cây = 70.000đ. Cho xin SĐT và địa chỉ nhận hàng để shop lên đơn nhé!
+
+Khách: 0912345678, 27 lê lợi sóc trăng
+Bot: ✅ Đã ghi nhận! SĐT 0912345678, địa chỉ 27 Lê Lợi Sóc Trăng. Shop sẽ liên hệ xác nhận trong 15 phút ạ. Cảm ơn bạn!
+
+Khách: ở đâu vậy
+Bot: 📍 Shop ở 27 Lê Lợi, Sóc Trăng ạ. Bạn cần bao nhiêu cây?
+
+Khách: 1 combo
+Bot: 📦 1 combo (3 cây) = 100.000đ. Cho xin SĐT + địa chỉ nhận hàng nhé!
+
+Khách: cảm ơn
+Bot: Không có gì! 😊 Cần gì thêm cứ nhắn nhé.
+"""
+
+# === GỌI GPT-4O MINI ===
+async def get_bot_response(sender_id: str, user_text: str) -> str:
+    """Gọi GPT-4o mini với context cuộc chat."""
+
+    # Lấy history
+    history = CONVERSATIONS.get(sender_id, [])
+
+    # Thêm message user
+    history.append({"role": "user", "content": user_text})
+
+    # Giới hạn history
+    if len(history) > MAX_HISTORY:
+        history = history[-MAX_HISTORY:]
+    CONVERSATIONS[sender_id] = history
+
+    try:
+        response = await openai_client.chat.completions.create(
+            model="gpt-4o-mini",
+            messages=[
+                {"role": "system", "content": SYSTEM_PROMPT},
+                *history,
+            ],
+            max_tokens=200,
+            temperature=0.3,
+        )
+
+        bot_text = response.choices[0].message.content.strip()
+
+        # Lưu response bot vào history
+        CONVERSATIONS[sender_id].append({"role": "assistant", "content": bot_text})
+
+        # Nếu history quá dài, trim
+        if len(CONVERSATIONS[sender_id]) > MAX_HISTORY:
+            CONVERSATIONS[sender_id] = CONVERSATIONS[sender_id][-MAX_HISTORY:]
+
+        return bot_text
+
+    except Exception as e:
+        print(f"GPT API error: {e}")
+        # Fallback
+        return (
+            "Xin lỗi, bot đang bận. 🙏\n"
+            "💰 35.000đ/cây | 100.000đ/combo 3 cây\n"
+            "📍 27 Lê Lợi, Sóc Trăng"
+        )
+
+# === WEBHOOK ROUTES ===
 @app.get("/webhook")
 async def verify_webhook(request: Request):
     params = request.query_params
-    if params.get("hub.mode") == "subscribe" and params.get("hub.verify_token") == VERIFY_TOKEN:
-        return int(params.get("hub.challenge"))
-    raise HTTPException(status_code=403, detail="Verification failed")
+    if (params.get("hub.mode") == "subscribe"
+            and params.get("hub.verify_token") == VERIFY_TOKEN):
+        return params.get("hub.challenge")
+    return "Verification failed"
 
-if __name__ == "__main__":
-    # Chạy FastAPI app
-    import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+@app.post("/webhook")
+async def handle_webhook(request: Request):
+    data = await request.json()
+    entry = data.get("entry", [])
+
+    for e in entry:
+        for msg in e.get("messaging", []):
+            # === MESSAGE ===
+            if "message" in msg:
+                user_text = msg["message"].get("text", "").strip()
+                sender_id = msg["sender"]["id"]
+
+                if not user_text:
+                    continue
+
+                # Gọi GPT
+                bot_response = await get_bot_response(sender_id, user_text)
+
+                # Gửi qua Facebook
+                await send_facebook_message(sender_id, bot_response)
+
+            # === POSTBACK (nếu có) ===
+            elif "postback" in msg:
+                pass  # Xử lý postback nếu cần
+
+    # Trả 200 ngay (Facebook yêu cầu < 20s)
+    return {"status": "ok"}
+
+# === GỬI FACEBOOK ===
+async def send_facebook_message(recipient_id: str, message: str):
+    url = "https://graph.facebook.com/v19.0/me/messages"
+    payload = {
+        "recipient": {"id": recipient_id},
+        "message": {"text": message}
+    }
+    headers = {
+        "Authorization": f"Bearer {FACEBOOK_ACCESS_TOKEN}",
+        "Content-Type": "application/json"
+    }
+    async with httpx.AsyncClient(timeout=10) as client:
+        resp = await client.post(url, json=payload, headers=headers)
+        if resp.status_code != 200:
+            print(f"FB API error: {resp.status_code} {resp.text}")
+
+# === HEALTH ===
+@app.get("/")
+async def health():
+    return {"status": "ok", "model": "gpt-4o-mini"}
