@@ -190,7 +190,7 @@ async def get_bot_response(sender_id: str, user_text: str) -> tuple[str, str, st
     text_lower = user_text.lower()
 
     if any(w in text_lower for w in ["sdt cũ", "số cũ", "địa chỉ cũ", "cùng lúc nãy", "vẫn cũ"]) and cust_info:
-    # Tự điền vào bot_text (thay phần "cho xin SĐT" bằng thông tin cũ)
+        # Tự điền vào bot_text (thay phần "cho xin SĐT" bằng thông tin cũ)
         bot_text = (
             f"✅ Đã ghi nhận!\n"
             f"- SĐT: {cust_info.get('phone', '...')}\n"
@@ -207,12 +207,14 @@ async def get_bot_response(sender_id: str, user_text: str) -> tuple[str, str, st
             history = history[-MAX_HISTORY:]
         CONVERSATIONS[sender_id] = history
 
+        # ⚡ Lấy giá từ lịch sử chat (tìm [PRICE:xxx] gần nhất)
         price_tag = ""
-        price_match = re.search(r'\[PRICE:(\d+)\]', bot_text)
-        
-        if price_match:
-            price_tag = price_match.group(1)
-            bot_text = bot_text.replace(price_match.group(0),"").strip()
+        for msg in reversed(CONVERSATIONS.get(sender_id, [])):
+            if msg.get("role") == "assistant":
+                price_match = re.search(r'\[PRICE:(\d+)\]', msg.get("content", ""))
+                if price_match:
+                    price_tag = price_match.group(1)
+                    break
 
         return bot_text, notify_tag, price_tag
         
@@ -239,12 +241,20 @@ async def get_bot_response(sender_id: str, user_text: str) -> tuple[str, str, st
         response = await openai_client.chat.completions.create(
             model="gpt-4o-mini",
             messages=[{"role": "system", "content": system_content}, *history],
-            max_tokens=120,
+            max_tokens=200,
             temperature=0.3,
         )
         bot_text = response.choices[0].message.content.strip()
 
         notify_tag = "NONE"
+        price_tag = ""
+
+        # ⚡ Tách [PRICE:xxx] ra khỏi bot_text (nếu GPT kèm theo)
+        price_match = re.search(r'\[PRICE:(\d+)\]', bot_text)
+        if price_match:
+            price_tag = price_match.group(1)
+            bot_text = bot_text.replace(price_match.group(0), "").strip()
+
         if "[NOTIFY:ORDER]" in bot_text:
             notify_tag = "ORDER"
             bot_text = bot_text.replace("[NOTIFY:ORDER]", "").strip()
@@ -260,13 +270,22 @@ async def get_bot_response(sender_id: str, user_text: str) -> tuple[str, str, st
             elif any(w in user_text.lower() for w in ["đơn", "đặt", "giao cho", "nhận hàng"]):
                 notify_tag = "ORDER"      
 
+        # ⚡ ORDER nhưng chưa có giá → quét ngược lịch sử tìm [PRICE:xxx] gần nhất
+        if notify_tag == "ORDER" and not price_tag:
+            for msg in reversed(CONVERSATIONS.get(sender_id, [])):
+                if msg.get("role") == "assistant":
+                    m = re.search(r'\[PRICE:(\d+)\]', msg.get("content", ""))
+                    if m:
+                        price_tag = m.group(1)
+                        break
+
         print(f"🏷️  notify_tag = {notify_tag} | user = {user_text}")
 
         CONVERSATIONS[sender_id].append({"role": "assistant", "content": bot_text})
         if len(CONVERSATIONS[sender_id]) > MAX_HISTORY:
             CONVERSATIONS[sender_id] = CONVERSATIONS[sender_id][-MAX_HISTORY:]
 
-        return bot_text, notify_tag, ""
+        return bot_text, notify_tag, price_tag
 
     except Exception as e:
         print(f"GPT error: {e}")
@@ -314,7 +333,8 @@ async def send_telegram(message: str, sender_id: str = ""):
 # === GỬI FACEBOOK ===
 # DUYỆT: THÊM
 async def get_fb_name(sender_id: str) -> str:
-    """Lấy tên khách từ Facebook Graph API, cache lại."""
+    """Lấy tên khách từ Facebook Graph API, cache lại.
+    Hardened: timeout 8s, 1 retry, fallback CUSTOMER_INFO / phone."""
     if sender_id in FB_NAMES:
         return FB_NAMES[sender_id]
 
@@ -322,19 +342,40 @@ async def get_fb_name(sender_id: str) -> str:
     headers = {
         "Authorization": f"Bearer {FACEBOOK_ACCESS_TOKEN}",
     }
-    try:
-        async with httpx.AsyncClient(timeout=5) as client:
-            resp = await client.get(url, headers=headers)
-            if resp.status_code == 200:
-                data = resp.json()
-                name = data.get("name", sender_id)
-                FB_NAMES[sender_id] = name
-                print(f"👤 FB name: {sender_id} → {name}")
-                return name
-    except Exception as e:
-        print(f"FB name error: {e}")
 
-    return sender_id  # fallback: dùng ID
+    # ⚡ Fallback nhanh: nếu đã có phone trong CUSTOMER_INFO → dùng kèm
+    def _local_fallback() -> str:
+        info = CUSTOMER_INFO.get(sender_id, {})
+        phone = info.get("phone", "")
+        if phone:
+            return f"Khách {phone}"
+        return sender_id
+
+    last_err = None
+    for attempt in range(2):  # 1 lần đầu + 1 retry
+        try:
+            async with httpx.AsyncClient(timeout=8) as client:
+                resp = await client.get(url, headers=headers)
+                if resp.status_code == 200:
+                    data = resp.json()
+                    name = data.get("name")
+                    if name and name != sender_id:
+                        FB_NAMES[sender_id] = name
+                        print(f"👤 FB name: {sender_id} → {name}")
+                        return name
+                    # Graph trả 200 nhưng không có field name (thiếu quyền)
+                    last_err = "no name field (status 200)"
+                else:
+                    last_err = f"status {resp.status_code}"
+        except Exception as e:
+            last_err = str(e)
+        if attempt == 0:
+            await asyncio.sleep(0.5)
+
+    print(f"⚠️ FB name failed for {sender_id}: {last_err}")
+    fallback = _local_fallback()
+    FB_NAMES[sender_id] = fallback  # cache fallback để không gọi lại liên tục
+    return fallback
 
 async def send_facebook_message(recipient_id: str, message: str):
     url = "https://graph.facebook.com/v19.0/me/messages"
