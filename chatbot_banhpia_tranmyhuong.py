@@ -23,7 +23,23 @@ OWNER_IN_CHAT: dict[str, bool] = {}
 LAST_CUSTOMER_MSG: dict[str, float] = {}  # ⏰ time của lần khách nhắn cuối
 CUSTOMER_INFO: dict[str, dict] = {}
 FB_NAMES: dict[str, str] = {}
+LAST_PRICE: dict[str, str] = {}  # giá đơn gần nhất mỗi khách (vì tag bị xóa khỏi history)
 
+# 🛡️ Chống spam do Facebook gửi lại (redeliver) cùng 1 webhook event nhiều lần
+PROCESSED_MIDS: dict[str, float] = {}
+MID_TTL_SECONDS = 600  # giữ 10 phút là đủ để chặn mọi lần retry của FB
+
+def is_duplicate_mid(mid: str) -> bool:
+    """True nếu message này đã xử lý rồi (FB gửi lại event cũ)."""
+    now = time.time()
+    # dọn rác định kỳ để dict không phình to mãi
+    for k, t in list(PROCESSED_MIDS.items()):
+        if now - t > MID_TTL_SECONDS:
+            PROCESSED_MIDS.pop(k, None)
+    if mid in PROCESSED_MIDS:
+        return True
+    PROCESSED_MIDS[mid] = now
+    return False
 
 
 # Timeout: 5 phút
@@ -31,6 +47,49 @@ TIMEOUT_SECONDS = 5 * 60
 
 # Từ khóa "xong"
 DONE_KEYWORDS = ["cảm ơn", "ok", "dạ", "vâng", "được", "thật sự", "bye", "tạm biệt", "ok nhé", "dạ được"]
+
+# === 🧮 TÍNH GIÁ COMBO BẰNG CODE (không để GPT tự tính, tránh sai số) ===
+COMBO_PRICE = 100_000
+COMBO_QTY = 3
+UNIT_PRICE = 40_000
+
+def calc_price(n: int) -> dict:
+    """Tính tổ hợp rẻ nhất cho n cây, và gợi ý mua thêm để tròn combo tiếp theo (nếu có lợi)."""
+    combos, rem = divmod(n, COMBO_QTY)
+    total = combos * COMBO_PRICE + rem * UNIT_PRICE
+    flat = n * UNIT_PRICE
+    result = {
+        "qty": n,
+        "total": total,
+        "flat": flat,
+        "saved": flat - total,
+        "upsell": None,
+    }
+    if rem != 0:
+        need = COMBO_QTY - rem
+        new_qty = n + need
+        new_total = (combos + 1) * COMBO_PRICE
+        new_flat = new_qty * UNIT_PRICE
+        new_saved = new_flat - new_total
+        # chỉ gợi ý nếu việc mua thêm THỰC SỰ có lợi hơn (tiết kiệm tăng thêm)
+        if new_saved > result["saved"]:
+            result["upsell"] = {
+                "add": need,
+                "new_qty": new_qty,
+                "new_total": new_total,
+                "new_saved": new_saved,
+            }
+    return result
+
+
+def detect_quantity(text: str) -> int | None:
+    """Bắt số lượng 'cây' khách nhắc tới, ví dụ '7 cây', '7cay', '7 cai'."""
+    m = re.search(r'\b(\d{1,3})\s*(cây|cay|cái|cai)\b', text.lower())
+    if m:
+        n = int(m.group(1))
+        if 0 < n <= 200:
+            return n
+    return None
 
 
 # === SYSTEM PROMPT (giữ nguyên code cũ của bạn) ===
@@ -53,15 +112,15 @@ Khi khách nói số lượng, bạn PHẢI tính tổ hợp rẻ nhất:
 ### Ví dụ tính:
 | Khách muốn | Tổ hợp rẻ nhất | Mua lẻ thuần | Đề xuất thêm |
 |---|---|---|---|
-| 1 cây | 1×35.000 = **35.000đ** | 35.000đ | "Mua 3 cây (combo) chỉ 100.000đ, rẻ hơn ạ!" |
-| 2 cây | 2×35.000 = **70.000đ** | 70.000đ | "Mua thêm 1 cây thành 3 (combo) = 100.000đ, rẻ hơn mua lẻ ạ!" |
-| 3 cây | 1 combo = **100.000đ** | 105.000đ | "Combo 3 cây 100.000đ, tiết kiệm 5.000đ ạ!" |
-| 4 cây | 1 combo + 1×35.000 = **135.000đ** | 140.000đ | "1 combo + 1 cây = 135.000đ, rẻ hơn mua lẻ ạ!" |
-| 5 cây | 1 combo + 2×35.000 = **170.000đ** | 175.000đ | "1 combo + 2 cây = 170.000đ. Hoặc mua thêm 1 cây thành 6 (2 combo) = 200.000đ, rẻ hơn mua lẻ 6 cây (210.000đ) ạ!" |
-| 6 cây | 2 combo = **200.000đ** | 210.000đ | "2 combo 6 cây = 200.000đ, tiết kiệm 10.000đ ạ!" |
-| 7 cây | 2 combo + 1×35.000 = **235.000đ** | 245.000đ | "2 combo + 1 cây = 235.000đ ạ!" |
-| 8 cây | 2 combo + 2×35.000 = **270.000đ** | 280.000đ | "2 combo + 2 cây = 270.000đ ạ!" |
-| 9 cây | 3 combo = **300.000đ** | 315.000đ | "3 combo 9 cây = 300.000đ, tiết kiệm 15.000đ ạ!"
+| 1 cây | 1×40.000 = **40.000đ** | 40.000đ | "Mua 3 cây (combo) chỉ 100.000đ, rẻ hơn ạ!" |
+| 2 cây | 2×40.000 = **80.000đ** | 80.000đ | "Mua thêm 1 cây thành 3 (combo) = 100.000đ, rẻ hơn mua lẻ ạ!" |
+| 3 cây | 1 combo = **100.000đ** | 120.000đ | "Combo 3 cây 100.000đ, tiết kiệm 20.000đ ạ!" |
+| 4 cây | 1 combo + 1×40.000 = **140.000đ** | 140.000đ | "1 combo + 1 cây = 135.000đ, rẻ hơn mua lẻ ạ!" |
+| 5 cây | 1 combo + 2×40.000 = **180.000đ** | 180.000đ | "1 combo + 2 cây = 180.000đ. Hoặc mua thêm 1 cây thành 6 (2 combo) = 200.000đ, rẻ hơn mua lẻ 6 cây (240.000đ) ạ!" |
+| 6 cây | 2 combo = **200.000đ** | 240.000đ | "2 combo 6 cây = 200.000đ, tiết kiệm 40.000đ ạ!" |
+| 7 cây | 2 combo + 1×40.000 = **240.000đ** | 240.000đ | "2 combo + 1 cây = 240.000đ ạ!" |
+| 8 cây | 2 combo + 2×40.000 = **280.000đ** | 280.000đ | "2 combo + 2 cây = 280.000đ ạ!" |
+| 9 cây | 3 combo = **300.000đ** | 360.000đ | "3 combo 9 cây = 300.000đ, tiết kiệm 60.000đ ạ!"
 
 ### LUÔN làm:
 1. Tính giá rẻ nhất (dùng combo khi được)
@@ -99,11 +158,11 @@ Ví dụ response đầy đủ:
 
 ## VÍ DỤ CUỘC CHAT
 Khách: nhiu
-Bot: 💰 Bánh pia 1 cây 35.000đ, combo 3 cây 100.000đ. Bạn cần bao nhiêu ạ?
+Bot: 💰 Bánh pia 1 cây 40.000đ, combo 3 cây 100.000đ. Bạn cần bao nhiêu ạ?
 [NOTIFY:NONE]
 
 Khách: 2 cây
-Bot: 🌳 2 cây = 70.000đ. Cho xin SĐT và địa chỉ nhận hàng để shop lên đơn nhé!
+Bot: 🌳 2 cây = 80.000đ. Cho xin SĐT và địa chỉ nhận hàng để shop lên đơn nhé!
 [NOTIFY:NONE]
 
 Khách: 0912345678, 27 lê lợi sóc trăng
@@ -189,7 +248,7 @@ async def get_bot_response(sender_id: str, user_text: str) -> tuple[str, str, st
     cust_info = CUSTOMER_INFO.get(sender_id, {})
     text_lower = user_text.lower()
 
-    if any(w in text_lower for w in ["sdt cũ", "số cũ", "địa chỉ cũ", "cùng lúc nãy", "vẫn cũ"]) and cust_info:
+    if any(w in text_lower for w in ["sdt cũ", "sđt cũ", "số cũ", "địa chỉ cũ", "cùng lúc nãy", "vẫn cũ", "như cũ"]) and cust_info:
         # Tự điền vào bot_text (thay phần "cho xin SĐT" bằng thông tin cũ)
         bot_text = (
             f"✅ Đã ghi nhận!\n"
@@ -207,14 +266,8 @@ async def get_bot_response(sender_id: str, user_text: str) -> tuple[str, str, st
             history = history[-MAX_HISTORY:]
         CONVERSATIONS[sender_id] = history
 
-        # ⚡ Lấy giá từ lịch sử chat (tìm [PRICE:xxx] gần nhất)
-        price_tag = ""
-        for msg in reversed(CONVERSATIONS.get(sender_id, [])):
-            if msg.get("role") == "assistant":
-                price_match = re.search(r'\[PRICE:(\d+)\]', msg.get("content", ""))
-                if price_match:
-                    price_tag = price_match.group(1)
-                    break
+        # ⚡ Lấy giá đơn gần nhất đã lưu riêng cho khách này (không dựa vào history nữa)
+        price_tag = LAST_PRICE.get(sender_id, "")
 
         return bot_text, notify_tag, price_tag
         
@@ -231,6 +284,30 @@ async def get_bot_response(sender_id: str, user_text: str) -> tuple[str, str, st
             "→ TỰ ĐIỀN thông tin trên. Xác nhận: \"SĐT 09xx..., địa chỉ 27 Lê Lợi... đúng không ạ?\""
         )
 
+    # ⚡ Nếu khách nhắc số lượng cây → tính sẵn giá bằng code, ép GPT dùng đúng số này
+    detected_qty = detect_quantity(user_text)
+    forced_price = None
+    if detected_qty:
+        calc = calc_price(detected_qty)
+        forced_price = calc["total"]
+        lines = [
+            f"\n\n## 💰 GIÁ ĐÃ TÍNH SẴN CHO {detected_qty} CÂY (BẮT BUỘC dùng đúng số này, KHÔNG được tự tính lại)",
+            f"- Tổng tiền: {calc['total']:,}đ (đã dùng combo tối ưu)".replace(",", "."),
+            f"- Mua lẻ thuần (không combo): {calc['flat']:,}đ".replace(",", "."),
+        ]
+        if calc["saved"] > 0:
+            lines.append(f"- Tiết kiệm: {calc['saved']:,}đ so với mua lẻ".replace(",", "."))
+        if calc["upsell"]:
+            u = calc["upsell"]
+            lines.append(
+                f"- Gợi ý thêm: mua thêm {u['add']} cây thành {u['new_qty']} cây "
+                f"= {u['new_total']:,}đ (tiết kiệm {u['new_saved']:,}đ so với mua lẻ {u['new_qty']} cây)".replace(",", ".")
+            )
+        else:
+            lines.append("- KHÔNG có gợi ý mua thêm nào có lợi hơn ở mức này, đừng tự bịa ra đề xuất khác.")
+        lines.append(f"- Nếu chốt đơn ở {detected_qty} cây, dùng [PRICE:{calc['total']}]")
+        system_content += "\n".join(lines)
+
     history = CONVERSATIONS.get(sender_id, [])
     history.append({"role": "user", "content": user_text})
     if len(history) > MAX_HISTORY:
@@ -241,28 +318,30 @@ async def get_bot_response(sender_id: str, user_text: str) -> tuple[str, str, st
         response = await openai_client.chat.completions.create(
             model="gpt-4o-mini",
             messages=[{"role": "system", "content": system_content}, *history],
-            max_tokens=200,
-            temperature=0.3,
+            max_tokens=300,
+            temperature=0.2,
         )
         bot_text = response.choices[0].message.content.strip()
 
         notify_tag = "NONE"
         price_tag = ""
 
-        # ⚡ Tách [PRICE:xxx] ra khỏi bot_text (nếu GPT kèm theo)
-        price_match = re.search(r'\[PRICE:(\d+)\]', bot_text)
+        # ⚡ Tách [PRICE:xxx] ra khỏi bot_text (khoan dung: cho phép khoảng trắng,
+        # dấu chấm/phẩy ngăn cách nghìn, hoa/thường lẫn lộn — GPT hay lệch format)
+        price_match = re.search(r'\[\s*price\s*:\s*([\d.,]+)\s*\]', bot_text, re.IGNORECASE)
         if price_match:
-            price_tag = price_match.group(1)
+            price_tag = re.sub(r'[^\d]', '', price_match.group(1))
             bot_text = bot_text.replace(price_match.group(0), "").strip()
 
-        if "[NOTIFY:ORDER]" in bot_text:
-            notify_tag = "ORDER"
-            bot_text = bot_text.replace("[NOTIFY:ORDER]", "").strip()
-        elif "[NOTIFY:CONFUSED]" in bot_text:
-            notify_tag = "CONFUSED"
-            bot_text = bot_text.replace("[NOTIFY:CONFUSED]", "").strip()
-        elif "[NOTIFY:NONE]" in bot_text:
-            bot_text = bot_text.replace("[NOTIFY:NONE]", "").strip()
+        notify_match = re.search(r'\[\s*notify\s*:\s*(order|confused|none)\s*\]', bot_text, re.IGNORECASE)
+        if notify_match:
+            notify_tag = notify_match.group(1).upper()
+            bot_text = bot_text.replace(notify_match.group(0), "").strip()
+
+        # 🧹 Dọn sạch MỌI tag còn sót (phòng khi GPT viết sai format không khớp regex trên)
+        # → tránh tag lộ ra tin nhắn gửi khách như "[PRICE:70000]"
+        bot_text = re.sub(r'\[\s*(price|notify)\s*:[^\]]*\]', '', bot_text, flags=re.IGNORECASE).strip()
+        bot_text = re.sub(r'\n{3,}', '\n\n', bot_text).strip()
 
         if notify_tag == "NONE":
             if re.search(r'\b0\d{9,10}\b', user_text):
@@ -270,16 +349,19 @@ async def get_bot_response(sender_id: str, user_text: str) -> tuple[str, str, st
             elif any(w in user_text.lower() for w in ["đơn", "đặt", "giao cho", "nhận hàng"]):
                 notify_tag = "ORDER"      
 
-        # ⚡ ORDER nhưng chưa có giá → quét ngược lịch sử tìm [PRICE:xxx] gần nhất
-        if notify_tag == "ORDER" and not price_tag:
-            for msg in reversed(CONVERSATIONS.get(sender_id, [])):
-                if msg.get("role") == "assistant":
-                    m = re.search(r'\[PRICE:(\d+)\]', msg.get("content", ""))
-                    if m:
-                        price_tag = m.group(1)
-                        break
+        # ⚡ Nếu đơn chốt đúng số lượng vừa detect được ở lượt này → ưu tiên dùng giá
+        # đã tính bằng code (chắc chắn đúng) thay vì tin GPT tự viết tag
+        if notify_tag == "ORDER" and forced_price is not None:
+            price_tag = str(forced_price)
 
-        print(f"🏷️  notify_tag = {notify_tag} | user = {user_text}")
+        # ⚡ ORDER nhưng vẫn chưa có giá → dùng giá đơn gần nhất đã lưu cho khách này
+        if notify_tag == "ORDER" and not price_tag:
+            price_tag = LAST_PRICE.get(sender_id, "")
+
+        if notify_tag == "ORDER" and price_tag:
+            LAST_PRICE[sender_id] = price_tag
+
+        print(f"🏷️  notify_tag = {notify_tag} | price_tag = {price_tag} | user = {user_text}")
 
         CONVERSATIONS[sender_id].append({"role": "assistant", "content": bot_text})
         if len(CONVERSATIONS[sender_id]) > MAX_HISTORY:
@@ -363,8 +445,9 @@ async def get_fb_name(sender_id: str) -> str:
                         FB_NAMES[sender_id] = name
                         print(f"👤 FB name: {sender_id} → {name}")
                         return name
-                    # Graph trả 200 nhưng không có field name (thiếu quyền)
-                    last_err = "no name field (status 200)"
+                    # Graph trả 200 nhưng không có field name (thường do thiếu quyền
+                    # truy cập field 'name' trên PSID — cần Advanced Access / App Review)
+                    last_err = f"no name field (status 200), raw={resp.text[:200]}"
                 else:
                     last_err = f"status {resp.status_code}"
         except Exception as e:
@@ -482,12 +565,29 @@ async def verify_webhook(request: Request):
 
 @app.post("/webhook")
 async def handle_webhook(request: Request):
+    """
+    ⚡ QUAN TRỌNG: trả 200 cho Facebook NGAY LẬP TỨC, không chờ GPT/Telegram chạy xong.
+    Nếu xử lý xong mới return (như code cũ), khi GPT/Telegram hơi chậm, Facebook có thể
+    coi là timeout và TỰ ĐỘNG GỬI LẠI (redeliver) cùng 1 webhook → bot trả lời 2-3 lần.
+    Xử lý thật sự được đẩy sang task nền; mid-dedupe chặn thêm lớp nữa nếu FB vẫn gửi lại.
+    """
     data = await request.json()
+    asyncio.create_task(process_messaging_events(data))
+    return {"status": "ok"}
+
+
+async def process_messaging_events(data: dict):
     entry = data.get("entry", [])
 
     for e in entry:
         for msg in e.get("messaging", []):
             if "message" in msg:
+                # 🛡️ Chặn xử lý trùng nếu Facebook gửi lại cùng 1 message (mid)
+                mid = msg["message"].get("mid")
+                if mid and is_duplicate_mid(mid):
+                    print(f"🔁 Bỏ qua event trùng, mid={mid}")
+                    continue
+
                 user_text = msg["message"].get("text", "").strip()
                 sender_id = msg["sender"]["id"]
 
@@ -557,8 +657,6 @@ async def handle_webhook(request: Request):
 
                 else:
                     await send_facebook_message(sender_id, bot_text)
-
-    return {"status": "ok"}
 
 
 # === TELEGRAM WEBHOOK (nhận nút "✅ Xong") ===
