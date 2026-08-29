@@ -1,4 +1,5 @@
 import os
+import re
 import time
 import asyncio
 import httpx
@@ -198,7 +199,6 @@ async def get_bot_response(sender_id: str, user_text: str) -> tuple[str, str]:
         elif "[NOTIFY:NONE]" in bot_text:
             bot_text = bot_text.replace("[NOTIFY:NONE]", "").strip()
 
-        import re
         if notify_tag == "NONE":
             if re.search(r'\b0\d{9,10}\b', user_text):
                 notify_tag = "ORDER"
@@ -209,7 +209,7 @@ async def get_bot_response(sender_id: str, user_text: str) -> tuple[str, str]:
 
         CONVERSATIONS[sender_id].append({"role": "assistant", "content": bot_text})
         if len(CONVERSATIONS[sender_id]) > MAX_HISTORY:
-            CONVERSATIONS[sender_id] = CONVERSATIONS[sender_id][-MAX_HISTORY:]x
+            CONVERSATIONS[sender_id] = CONVERSATIONS[sender_id][-MAX_HISTORY:]
 
         return bot_text, notify_tag
 
@@ -249,9 +249,11 @@ async def send_telegram(message: str, sender_id: str = ""):
 
     try:
         async with httpx.AsyncClient(timeout=10) as client:
-            await client.post(url, json=payload)
+            resp = await client.post(url, json=payload)
+            if resp.status_code != 200:
+                print(f"❌ Telegram API {resp.status_code}: {resp.text}")
     except Exception as e:
-        print(f"Telegram error: {e}")
+        print(f"❌ Telegram error: {e}")
 
 
 # === GỬI FACEBOOK ===
