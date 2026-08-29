@@ -22,6 +22,7 @@ MAX_HISTORY = 10
 OWNER_IN_CHAT: dict[str, bool] = {}
 LAST_CUSTOMER_MSG: dict[str, float] = {}  # ⏰ time của lần khách nhắn cuối
 CUSTOMER_INFO: dict[str, dict] = {}
+FB_NAMES: dict[str, str] = {}
 
 
 
@@ -82,7 +83,7 @@ Khi khách nói số lượng, bạn PHẢI tính tổ hợp rẻ nhất:
 
 ## 📢 TAG THÔNG BÁO (BẮT BUỘC)
 Cuối MỖI response, bạn PHẢI thêm đúng 1 dòng tag (không giải thích):
-- `[NOTIFY:ORDER]` → khi khách ĐÃ CUNG CẤP SĐT + địa chỉ (đơn hàng)
+- `[NOTIFY:ORDER]` → khi khách ĐÃ CUNG CẤP SĐT + địa chỉ (đơn hàng).  KÈM `[PRICE:xxx]` (xxx = tổng tiền, ví dụ [PRICE:100000])
 - `[NOTIFY:CONFUSED]` → khi bạn KHÔNG HIỂU khách đang nói gì
 - `[NOTIFY:NONE]` → mọi trường hợp khác
 
@@ -160,7 +161,7 @@ Cuối MỖI response, dòng CUỐI CÙNG PHẢI là 1 trong 3 tag:
 [NOTIFY:NONE]
 
 KHI NÀO DÙNG [NOTIFY:ORDER]:
-- Khách ĐÃ nói SĐT (09xx, 07xx, 01xx...), VÀ khách ĐÃ nói địa chỉ (đường, phường, thành phố...)
+- Khách ĐÃ nói SĐT (09xx, 07xx, 01xx...), VÀ khách ĐÃ nói địa chỉ (đường, phường, thành phố...).
 - HOẶC khách nói "đơn", "đặt", "giao cho tôi"
 → BẤT KỲ 1 trong 2 = [NOTIFY:ORDER]
 
@@ -174,9 +175,16 @@ MỌI TRƯỜNG HỢP KHÁC:
 ⚠️ KHÔNG ĐƯỢC BỎ SÓT TAG. MỖI RESPONSE PHẢI CÓ TAG.
 ⚠️ TAG PHẢI LÀ DÒNG CUỐI CÙNG.
 
+💰 TAG GIÁ (KHI [NOTIFY:ORDER])
+Khi bạn dùng [NOTIFY:ORDER], PHẢI kèm thêm 1 dòng [PRICE:xxx] (xxx = tổng tiền đơn, không dấu chấm).
+Ví dụ:
+"✅ Đã ghi nhận! 2 combo = 200.000đ. Cảm ơn bạn!
+[PRICE:200000]
+[NOTIFY:ORDER]"
+
 """
 # === GPT ===
-async def get_bot_response(sender_id: str, user_text: str) -> tuple[str, str]:
+async def get_bot_response(sender_id: str, user_text: str) -> tuple[str, str, str]:
     system_content = SYSTEM_PROMPT
     cust_info = CUSTOMER_INFO.get(sender_id, {})
     text_lower = user_text.lower()
@@ -199,7 +207,14 @@ async def get_bot_response(sender_id: str, user_text: str) -> tuple[str, str]:
             history = history[-MAX_HISTORY:]
         CONVERSATIONS[sender_id] = history
 
-        return bot_text, notify_tag 
+        price_tag = ""
+        price_match = re.search(r'\[PRICE:(\d+)\]', bot_text)
+        
+        if price_match:
+            price_tag = price_match.group(1)
+            bot_text = bot_text.replace(price_match.group(0),"").strip()
+
+        return bot_text, notify_tag, price_tag
         
 
     if cust_info:
@@ -251,11 +266,11 @@ async def get_bot_response(sender_id: str, user_text: str) -> tuple[str, str]:
         if len(CONVERSATIONS[sender_id]) > MAX_HISTORY:
             CONVERSATIONS[sender_id] = CONVERSATIONS[sender_id][-MAX_HISTORY:]
 
-        return bot_text, notify_tag
+        return bot_text, notify_tag, ""
 
     except Exception as e:
         print(f"GPT error: {e}")
-        return "Xin lỗi, bot đang bận. 🙏", "NONE"
+        return "Xin lỗi, bot đang bận. 🙏", "NONE", ""
     
 
 
@@ -297,6 +312,30 @@ async def send_telegram(message: str, sender_id: str = ""):
 
 
 # === GỬI FACEBOOK ===
+# DUYỆT: THÊM
+async def get_fb_name(sender_id: str) -> str:
+    """Lấy tên khách từ Facebook Graph API, cache lại."""
+    if sender_id in FB_NAMES:
+        return FB_NAMES[sender_id]
+
+    url = f"https://graph.facebook.com/v19.0/{sender_id}?fields=name"
+    headers = {
+        "Authorization": f"Bearer {FACEBOOK_ACCESS_TOKEN}",
+    }
+    try:
+        async with httpx.AsyncClient(timeout=5) as client:
+            resp = await client.get(url, headers=headers)
+            if resp.status_code == 200:
+                data = resp.json()
+                name = data.get("name", sender_id)
+                FB_NAMES[sender_id] = name
+                print(f"👤 FB name: {sender_id} → {name}")
+                return name
+    except Exception as e:
+        print(f"FB name error: {e}")
+
+    return sender_id  # fallback: dùng ID
+
 async def send_facebook_message(recipient_id: str, message: str):
     url = "https://graph.facebook.com/v19.0/me/messages"
     payload = {
@@ -361,7 +400,6 @@ async def release_owner(sender_id: str, reason: str):
         f"📝 Lý do: {reason}\n"
         f"🤖 Bot tiếp nhận lại."
     )
-
 
 # === ⏰ TIMEOUT CHECKER (chạy nền) ===
 async def timeout_checker():
@@ -434,17 +472,29 @@ async def handle_webhook(request: Request):
                     continue
 
                 # === BOT XỬ LÝ BÌNH THƯỜNG ===
-                bot_text, notify_tag = await get_bot_response(sender_id, user_text)
+                bot_text, notify_tag, price_tag = await get_bot_response(sender_id, user_text)
 
                 if notify_tag == "ORDER":
-                    save_customer_info(sender_id, user_text) 
+                    save_customer_info(sender_id, user_text)
+
+                    # ⚡ Lấy tên khách
+                    fb_name = await get_fb_name(sender_id)
+
+                    # ⚡ Định dạng giá
+                    price_display = ""
+                    if price_tag:
+                        price_num = int(price_tag)
+                        price_display = f"{price_num:,}".replace(",", ".") + "đ"
+
                     await send_telegram(
                         f"🛒 <b>ĐƠN HÀNG MỚI</b>\n"
                         f"━━━━━━━━━━━━━━━━\n"
-                        f"👤 FB: <code>{sender_id}</code>\n"
+                        f"👤 Tên: <b>{fb_name}</b>\n"
+                        f"🆔 FB: <code>{sender_id}</code>\n"
+                        f"💰 Giá: <b>{price_display or '...'}</b>\n"
                         f"💬 Khách: <i>{user_text}</i>\n"
                         f"📝 Bot: <i>{bot_text}</i>",
-                        sender_id,  # ← không cần nút "Xong" cho đơn hàng
+                        sender_id,
                     )
                     await send_facebook_message(sender_id, bot_text)
 
