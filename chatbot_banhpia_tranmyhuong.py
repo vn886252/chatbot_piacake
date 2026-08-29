@@ -21,6 +21,9 @@ CONVERSATIONS: dict[str, list[dict]] = {}
 MAX_HISTORY = 10
 OWNER_IN_CHAT: dict[str, bool] = {}
 LAST_CUSTOMER_MSG: dict[str, float] = {}  # ⏰ time của lần khách nhắn cuối
+CUSTOMER_INFO: dict[str, dict] = {}
+
+
 
 # Timeout: 5 phút
 TIMEOUT_SECONDS = 5 * 60
@@ -174,6 +177,43 @@ MỌI TRƯỜNG HỢP KHÁC:
 """
 # === GPT ===
 async def get_bot_response(sender_id: str, user_text: str) -> tuple[str, str]:
+    system_content = SYSTEM_PROMPT
+    cust_info = CUSTOMER_INFO.get(sender_id, {})
+    text_lower = user_text.lower()
+
+    if any(w in text_lower for w in ["sdt cũ", "số cũ", "địa chỉ cũ", "cùng lúc nãy", "vẫn cũ"]) and cust_info:
+    # Tự điền vào bot_text (thay phần "cho xin SĐT" bằng thông tin cũ)
+        bot_text = (
+            f"✅ Đã ghi nhận!\n"
+            f"- SĐT: {cust_info.get('phone', '...')}\n"
+            f"- Địa chỉ: {cust_info.get('address', '...')}\n"
+            f"Shop cảm ơn anh/chị đã ủng hộ ạ!"
+        )
+        # Override tag (vì bot đã tự điền → chắc chắn là ORDER)
+        notify_tag = "ORDER"
+        print(f"🏷️ notify_tag = {notify_tag} | user = {user_text} (TỰ ĐIỀN)")
+        history = CONVERSATIONS.get(sender_id, [])
+        history.append({"role": "user", "content": user_text})
+        history.append({"role": "assistant", "content": bot_text})
+        if len(history) > MAX_HISTORY:
+            history = history[-MAX_HISTORY:]
+        CONVERSATIONS[sender_id] = history
+
+        return bot_text, notify_tag 
+        
+
+    if cust_info:
+        system_content += f"\n\n## 📋 THÔNG TIN KHÁCH ĐÃ LƯU\n"
+        if cust_info.get("phone"):
+            system_content += f"- SĐT: {cust_info['phone']}\n"
+        if cust_info.get("address"):
+            system_content += f"- Địa chỉ: {cust_info['address']}\n"
+        system_content += (
+            "\n⚡ Khi khách nói \"SĐT cũ\", \"địa chỉ cũ\", \"cùng lúc nãy\", "
+            "\"vẫn địa chỉ cũ\", HOẶC chỉ nói số lượng (không nói SĐT/địa chỉ) "
+            "→ TỰ ĐIỀN thông tin trên. Xác nhận: \"SĐT 09xx..., địa chỉ 27 Lê Lợi... đúng không ạ?\""
+        )
+
     history = CONVERSATIONS.get(sender_id, [])
     history.append({"role": "user", "content": user_text})
     if len(history) > MAX_HISTORY:
@@ -183,7 +223,7 @@ async def get_bot_response(sender_id: str, user_text: str) -> tuple[str, str]:
     try:
         response = await openai_client.chat.completions.create(
             model="gpt-4o-mini",
-            messages=[{"role": "system", "content": SYSTEM_PROMPT}, *history],
+            messages=[{"role": "system", "content": system_content}, *history],
             max_tokens=120,
             temperature=0.3,
         )
@@ -271,6 +311,32 @@ async def send_facebook_message(recipient_id: str, message: str):
         resp = await client.post(url, json=payload, headers=headers)
         if resp.status_code != 200:
             print(f"FB error: {resp.status_code} {resp.text}")
+
+# DUYỆT: THÊM
+def save_customer_info(sender_id: str, text: str):
+    """Parse SĐT + địa chỉ từ text, lưu vào CUSTOMER_INFO."""
+    info = CUSTOMER_INFO.get(sender_id, {})
+
+    # Parse SĐT
+    phone_match = re.search(r'\b(0\d{9,10})\b', text)
+    if phone_match:
+        info["phone"] = phone_match.group(1)
+
+    # Parse địa chỉ: lấy phần sau từ khóa "địa chỉ", "ở", "giao", "nhận"
+    # Hoặc nếu không có SĐT trong text → coi là địa chỉ
+    addr_keywords = ["địa chỉ", "ở", "giao", "nhận hàng", "sóc trăng", "cần thơ", "hà nội"]
+    text_lower = text.lower()
+    if any(kw in text_lower for kw in addr_keywords) and not phone_match:
+        info["address"] = text.strip()
+    elif phone_match:
+        # Có SĐT → phần còn lại (bỏ SĐT) là địa chỉ
+        addr_part = text.replace(phone_match.group(1), "").strip(" ,.,-")
+        if len(addr_part) > 3:
+            info["address"] = addr_part
+
+    CUSTOMER_INFO[sender_id] = info
+    print(f"💾 Lưu {sender_id}: {info}")
+
 
 
 # === RELEASE OWNER (1 hàm dùng chung) ===
@@ -371,6 +437,7 @@ async def handle_webhook(request: Request):
                 bot_text, notify_tag = await get_bot_response(sender_id, user_text)
 
                 if notify_tag == "ORDER":
+                    save_customer_info(sender_id, user_text) 
                     await send_telegram(
                         f"🛒 <b>ĐƠN HÀNG MỚI</b>\n"
                         f"━━━━━━━━━━━━━━━━\n"
