@@ -146,6 +146,30 @@ Giá:
 - Môn kim sa: 20k
 
 Anh/chị lấy loại nào ạ?
+
+📢 TAG THÔNG BÁO (BẮT BUỘC – KHÔNG ĐƯỢC BỎ SÓT):
+
+Cuối MỖI response, dòng CUỐI CÙNG PHẢI là 1 trong 3 tag:
+
+[NOTIFY:ORDER]
+[NOTIFY:CONFUSED]
+[NOTIFY:NONE]
+
+KHI NÀO DÙNG [NOTIFY:ORDER]:
+- Khách ĐÃ nói SĐT (09xx, 07xx, 01xx...), VÀ khách ĐÃ nói địa chỉ (đường, phường, thành phố...)
+- HOẶC khách nói "đơn", "đặt", "giao cho tôi"
+→ BẤT KỲ 1 trong 2 = [NOTIFY:ORDER]
+
+KHI NÀO DÙNG [NOTIFY:CONFUSED]:
+- Bạn KHÔNG HIỂU khách nói gì
+- Khách nói từ bạn không biết
+
+MỌI TRƯỜNG HỢP KHÁC:
+[NOTIFY:NONE]
+
+⚠️ KHÔNG ĐƯỢC BỎ SÓT TAG. MỖI RESPONSE PHẢI CÓ TAG.
+⚠️ TAG PHẢI LÀ DÒNG CUỐI CÙNG.
+
 """
 # === GPT ===
 async def get_bot_response(sender_id: str, user_text: str) -> tuple[str, str]:
@@ -174,15 +198,26 @@ async def get_bot_response(sender_id: str, user_text: str) -> tuple[str, str]:
         elif "[NOTIFY:NONE]" in bot_text:
             bot_text = bot_text.replace("[NOTIFY:NONE]", "").strip()
 
+        import re
+        if notify_tag == "NONE":
+            if re.search(r'\b0\d{9,10}\b', user_text):
+                notify_tag = "ORDER"
+            elif any(w in user_text.lower() for w in ["đơn", "đặt", "giao cho", "nhận hàng"]):
+                notify_tag = "ORDER"      
+
+        print(f"🏷️  notify_tag = {notify_tag} | user = {user_text}")
+
         CONVERSATIONS[sender_id].append({"role": "assistant", "content": bot_text})
         if len(CONVERSATIONS[sender_id]) > MAX_HISTORY:
-            CONVERSATIONS[sender_id] = CONVERSATIONS[sender_id][-MAX_HISTORY:]
+            CONVERSATIONS[sender_id] = CONVERSATIONS[sender_id][-MAX_HISTORY:]x
 
         return bot_text, notify_tag
 
     except Exception as e:
         print(f"GPT error: {e}")
         return "Xin lỗi, bot đang bận. 🙏", "NONE"
+    
+
 
 
 # === GỬI TELEGRAM (có nút "✅ Xong") ===
