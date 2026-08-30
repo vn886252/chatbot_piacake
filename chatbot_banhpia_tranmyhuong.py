@@ -3,8 +3,33 @@ import re
 import time
 import asyncio
 import httpx
+import unicodedata
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 from fastapi import FastAPI, Request
 from openai import AsyncOpenAI
+
+VN_TZ = ZoneInfo("Asia/Ho_Chi_Minh")
+
+def today_str() -> str:
+    return datetime.now(VN_TZ).strftime("%Y-%m-%d")
+
+
+def strip_accents(s: str) -> str:
+    """Bỏ dấu tiếng Việt để so khớp không phân biệt có dấu/thiếu dấu
+    (khách hay gõ tắt/thiếu dấu, vd 'dia chi cu' thay vì 'địa chỉ cũ')."""
+    return ''.join(c for c in unicodedata.normalize('NFD', s) if unicodedata.category(c) != 'Mn')
+
+
+# Các cụm cho biết khách đang MUỐN DÙNG LẠI thông tin cũ (đã bỏ dấu để so khớp khoan dung)
+OLD_INFO_PHRASES = [
+    "sdt cu", "so cu", "dia chi cu", "cung luc nay", "van cu", "nhu cu",
+    "hoi nay da dat", "lan truoc", "don truoc", "khoi can gui lai",
+]
+
+def mentions_old_info(text: str) -> bool:
+    t = strip_accents(text.lower())
+    return any(p in t for p in OLD_INFO_PHRASES)
 
 # === CONFIG ===
 VERIFY_TOKEN = "1234"
@@ -42,6 +67,81 @@ def is_duplicate_mid(mid: str) -> bool:
     return False
 
 
+# === 📊 THỐNG KÊ ĐƠN HÀNG THEO NGÀY (giờ Việt Nam) ===
+DAILY_ORDERS: dict[str, list[dict]] = {}  # "YYYY-MM-DD" -> [{"sender_id","name","price","time"}]
+LAST_ORDER_LOGGED: dict[str, tuple] = {}  # sender_id -> (price_tag, timestamp), chống đếm trùng
+ORDER_DEDUP_WINDOW = 180  # giây — cùng khách + cùng giá trong khoảng này = 1 đơn, không đếm 2 lần
+REPORT_HOUR = 21     # giờ gửi báo cáo tự động mỗi ngày (giờ VN)
+REPORT_MINUTE = 30
+
+def log_order(sender_id: str, price_tag: str, fb_name: str):
+    """Ghi nhận 1 đơn vào thống kê ngày hôm nay. Có chống đếm trùng khi hội thoại
+    kích hoạt lại [NOTIFY:ORDER] nhiều lần cho cùng 1 đơn (vd khách nhắn thêm câu xác nhận)."""
+    if not price_tag:
+        return  # không rõ giá thì không tính vào doanh thu, tránh làm lệch số liệu
+
+    now = time.time()
+    last = LAST_ORDER_LOGGED.get(sender_id)
+    if last and last[0] == price_tag and (now - last[1]) < ORDER_DEDUP_WINDOW:
+        return  # nhiều khả năng là xác nhận lại đơn cũ, không phải đơn mới
+
+    LAST_ORDER_LOGGED[sender_id] = (price_tag, now)
+
+    day = today_str()
+    DAILY_ORDERS.setdefault(day, []).append({
+        "sender_id": sender_id,
+        "name": fb_name,
+        "price": int(price_tag),
+        "time": now,
+    })
+    print(f"📊 Ghi nhận đơn {day}: {fb_name} - {int(price_tag):,}đ".replace(",", "."))
+
+
+def build_report_text(day: str | None = None) -> str:
+    day = day or today_str()
+    orders = DAILY_ORDERS.get(day, [])
+    total_orders = len(orders)
+    total_revenue = sum(o["price"] for o in orders)
+
+    lines = [
+        f"📊 <b>BÁO CÁO DOANH THU NGÀY {day}</b>",
+        "━━━━━━━━━━━━━━━━",
+        f"🛒 Tổng đơn: <b>{total_orders}</b>",
+        f"💰 Tổng doanh thu: <b>{total_revenue:,}đ</b>".replace(",", "."),
+    ]
+    if total_orders:
+        avg = total_revenue // total_orders
+        lines.append(f"📈 Trung bình/đơn: {avg:,}đ".replace(",", "."))
+        lines.append("━━━━━━━━━━━━━━━━")
+        lines.append("📋 Chi tiết:")
+        for o in orders:
+            t = datetime.fromtimestamp(o["time"], VN_TZ).strftime("%H:%M")
+            price_display = f"{o['price']:,}đ".replace(",", ".")
+            lines.append(f"  {t} - {o['name']} - {price_display}")
+    else:
+        lines.append("Chưa có đơn nào hôm nay.")
+
+    return "\n".join(lines)
+
+
+async def send_daily_report(day: str | None = None):
+    await send_telegram(build_report_text(day))
+
+
+async def daily_report_scheduler():
+    """Chạy nền: tự động gửi báo cáo doanh thu vào REPORT_HOUR:REPORT_MINUTE mỗi ngày (giờ VN)."""
+    while True:
+        now = datetime.now(VN_TZ)
+        target = now.replace(hour=REPORT_HOUR, minute=REPORT_MINUTE, second=0, microsecond=0)
+        if target <= now:
+            target += timedelta(days=1)
+        await asyncio.sleep((target - now).total_seconds())
+        try:
+            await send_daily_report(today_str())
+        except Exception as e:
+            print(f"❌ Lỗi gửi báo cáo tự động: {e}")
+
+
 # Timeout: 5 phút
 TIMEOUT_SECONDS = 5 * 60
 
@@ -51,7 +151,7 @@ DONE_KEYWORDS = ["cảm ơn", "ok", "dạ", "vâng", "được", "thật sự", 
 # === 🧮 TÍNH GIÁ COMBO BẰNG CODE (không để GPT tự tính, tránh sai số) ===
 COMBO_PRICE = 100_000
 COMBO_QTY = 3
-UNIT_PRICE = 40_000
+UNIT_PRICE = 35_000
 
 def calc_price(n: int) -> dict:
     """Tính tổ hợp rẻ nhất cho n cây, và gợi ý mua thêm để tròn combo tiếp theo (nếu có lợi)."""
@@ -112,15 +212,15 @@ Khi khách nói số lượng, bạn PHẢI tính tổ hợp rẻ nhất:
 ### Ví dụ tính:
 | Khách muốn | Tổ hợp rẻ nhất | Mua lẻ thuần | Đề xuất thêm |
 |---|---|---|---|
-| 1 cây | 1×40.000 = **40.000đ** | 40.000đ | "Mua 3 cây (combo) chỉ 100.000đ, rẻ hơn ạ!" |
-| 2 cây | 2×40.000 = **80.000đ** | 80.000đ | "Mua thêm 1 cây thành 3 (combo) = 100.000đ, rẻ hơn mua lẻ ạ!" |
-| 3 cây | 1 combo = **100.000đ** | 120.000đ | "Combo 3 cây 100.000đ, tiết kiệm 20.000đ ạ!" |
-| 4 cây | 1 combo + 1×40.000 = **140.000đ** | 140.000đ | "1 combo + 1 cây = 135.000đ, rẻ hơn mua lẻ ạ!" |
-| 5 cây | 1 combo + 2×40.000 = **180.000đ** | 180.000đ | "1 combo + 2 cây = 180.000đ. Hoặc mua thêm 1 cây thành 6 (2 combo) = 200.000đ, rẻ hơn mua lẻ 6 cây (240.000đ) ạ!" |
-| 6 cây | 2 combo = **200.000đ** | 240.000đ | "2 combo 6 cây = 200.000đ, tiết kiệm 40.000đ ạ!" |
-| 7 cây | 2 combo + 1×40.000 = **240.000đ** | 240.000đ | "2 combo + 1 cây = 240.000đ ạ!" |
-| 8 cây | 2 combo + 2×40.000 = **280.000đ** | 280.000đ | "2 combo + 2 cây = 280.000đ ạ!" |
-| 9 cây | 3 combo = **300.000đ** | 360.000đ | "3 combo 9 cây = 300.000đ, tiết kiệm 60.000đ ạ!"
+| 1 cây | 1×35.000 = **35.000đ** | 35.000đ | "Mua 3 cây (combo) chỉ 100.000đ, rẻ hơn ạ!" |
+| 2 cây | 2×35.000 = **70.000đ** | 70.000đ | "Mua thêm 1 cây thành 3 (combo) = 100.000đ, rẻ hơn mua lẻ ạ!" |
+| 3 cây | 1 combo = **100.000đ** | 105.000đ | "Combo 3 cây 100.000đ, tiết kiệm 5.000đ ạ!" |
+| 4 cây | 1 combo + 1×35.000 = **135.000đ** | 140.000đ | "1 combo + 1 cây = 135.000đ, rẻ hơn mua lẻ ạ!" |
+| 5 cây | 1 combo + 2×35.000 = **170.000đ** | 175.000đ | "1 combo + 2 cây = 170.000đ. Hoặc mua thêm 1 cây thành 6 (2 combo) = 200.000đ, rẻ hơn mua lẻ 6 cây (210.000đ) ạ!" |
+| 6 cây | 2 combo = **200.000đ** | 210.000đ | "2 combo 6 cây = 200.000đ, tiết kiệm 10.000đ ạ!" |
+| 7 cây | 2 combo + 1×35.000 = **235.000đ** | 245.000đ | "2 combo + 1 cây = 235.000đ ạ!" |
+| 8 cây | 2 combo + 2×35.000 = **270.000đ** | 280.000đ | "2 combo + 2 cây = 270.000đ ạ!" |
+| 9 cây | 3 combo = **300.000đ** | 315.000đ | "3 combo 9 cây = 300.000đ, tiết kiệm 15.000đ ạ!"
 
 ### LUÔN làm:
 1. Tính giá rẻ nhất (dùng combo khi được)
@@ -158,11 +258,11 @@ Ví dụ response đầy đủ:
 
 ## VÍ DỤ CUỘC CHAT
 Khách: nhiu
-Bot: 💰 Bánh pia 1 cây 40.000đ, combo 3 cây 100.000đ. Bạn cần bao nhiêu ạ?
+Bot: 💰 Bánh pia 1 cây 35.000đ, combo 3 cây 100.000đ. Bạn cần bao nhiêu ạ?
 [NOTIFY:NONE]
 
 Khách: 2 cây
-Bot: 🌳 2 cây = 80.000đ. Cho xin SĐT và địa chỉ nhận hàng để shop lên đơn nhé!
+Bot: 🌳 2 cây = 70.000đ. Cho xin SĐT và địa chỉ nhận hàng để shop lên đơn nhé!
 [NOTIFY:NONE]
 
 Khách: 0912345678, 27 lê lợi sóc trăng
@@ -246,9 +346,8 @@ Ví dụ:
 async def get_bot_response(sender_id: str, user_text: str) -> tuple[str, str, str]:
     system_content = SYSTEM_PROMPT
     cust_info = CUSTOMER_INFO.get(sender_id, {})
-    text_lower = user_text.lower()
 
-    if any(w in text_lower for w in ["sdt cũ", "sđt cũ", "số cũ", "địa chỉ cũ", "cùng lúc nãy", "vẫn cũ", "như cũ"]) and cust_info:
+    if mentions_old_info(user_text) and cust_info:
         # Tự điền vào bot_text (thay phần "cho xin SĐT" bằng thông tin cũ)
         bot_text = (
             f"✅ Đã ghi nhận!\n"
@@ -477,7 +576,19 @@ async def send_facebook_message(recipient_id: str, message: str):
 
 # DUYỆT: THÊM
 def save_customer_info(sender_id: str, text: str):
-    """Parse SĐT + địa chỉ từ text, lưu vào CUSTOMER_INFO."""
+    """Parse SĐT + địa chỉ từ text, lưu vào CUSTOMER_INFO.
+
+    QUAN TRỌNG: hàm này CHỈ được gọi khi tin nhắn thực sự chứa thông tin MỚI.
+    Nếu khách đang nói VỀ đơn cũ (vd "giao địa chỉ cũ giúp mình", "dùng sđt lúc nãy")
+    thì đây không phải địa chỉ mới — tuyệt đối không được lưu đè lên dữ liệu đã có,
+    nếu không sẽ làm hỏng thông tin đúng đã lưu trước đó.
+    """
+    if mentions_old_info(text):
+        # Khách đang NHẮC tới thông tin cũ, không phải CUNG CẤP thông tin mới.
+        # Bỏ qua hoàn toàn để không ghi đè dữ liệu tốt đã lưu.
+        print(f"⏭️  Bỏ qua save_customer_info cho {sender_id} (câu nhắc lại thông tin cũ): {text!r}")
+        return
+
     info = CUSTOMER_INFO.get(sender_id, {})
 
     # Parse SĐT
@@ -485,17 +596,25 @@ def save_customer_info(sender_id: str, text: str):
     if phone_match:
         info["phone"] = phone_match.group(1)
 
-    # Parse địa chỉ: lấy phần sau từ khóa "địa chỉ", "ở", "giao", "nhận"
-    # Hoặc nếu không có SĐT trong text → coi là địa chỉ
-    addr_keywords = ["địa chỉ", "ở", "giao", "nhận hàng", "sóc trăng", "cần thơ", "hà nội"]
+    # Parse địa chỉ: chỉ lưu khi tin nhắn có TÍN HIỆU RÕ RÀNG là địa chỉ thật
+    # (có số nhà/số + có từ khóa địa danh), KHÔNG chỉ dựa vào 1 từ chung chung
+    # như "giao"/"ở" — vì rất nhiều câu bình thường của khách chứa các từ này
+    # (vd "giao địa chỉ cũ giúp mình") mà không hề chứa địa chỉ thật.
+    addr_keywords = ["địa chỉ", "đường", "phường", "quận", "sóc trăng", "cần thơ", "hà nội", "tp"]
     text_lower = text.lower()
-    if any(kw in text_lower for kw in addr_keywords) and not phone_match:
-        info["address"] = text.strip()
-    elif phone_match:
-        # Có SĐT → phần còn lại (bỏ SĐT) là địa chỉ
+    has_addr_keyword = any(kw in text_lower for kw in addr_keywords)
+    has_digit = bool(re.search(r'\d', text))
+
+    if phone_match:
+        # Có SĐT → phần còn lại (bỏ SĐT) là địa chỉ, nếu đủ dài để có ý nghĩa
         addr_part = text.replace(phone_match.group(1), "").strip(" ,.,-")
         if len(addr_part) > 3:
             info["address"] = addr_part
+    elif has_addr_keyword and has_digit:
+        # Không có SĐT, nhưng có cả từ khóa địa danh LẪN số (số nhà) → đủ tin cậy để coi là địa chỉ
+        info["address"] = text.strip()
+    # Nếu chỉ có từ khóa chung chung mà không có số, hoặc câu quá dài/mơ hồ
+    # → KHÔNG lưu, giữ nguyên địa chỉ cũ đã có (an toàn hơn là đoán bừa)
 
     CUSTOMER_INFO[sender_id] = info
     print(f"💾 Lưu {sender_id}: {info}")
@@ -550,7 +669,9 @@ async def timeout_checker():
 async def startup():
     # Chạy timeout checker nền
     asyncio.create_task(timeout_checker())
-    print("🚀 App chạy. Timeout checker hoạt động.")
+    # Chạy báo cáo doanh thu tự động mỗi ngày (giờ VN)
+    asyncio.create_task(daily_report_scheduler())
+    print(f"🚀 App chạy. Timeout checker hoạt động. Báo cáo tự động lúc {REPORT_HOUR:02d}:{REPORT_MINUTE:02d} mỗi ngày.")
 
 
 # === FACEBOOK WEBHOOK ===
@@ -638,6 +759,7 @@ async def process_messaging_events(data: dict):
                         sender_id,
                     )
                     await send_facebook_message(sender_id, bot_text)
+                    log_order(sender_id, price_tag, fb_name)
 
                 elif notify_tag == "CONFUSED":
                     # 📢 Nhờ bạn vào + có nút "✅ Xong"
@@ -700,6 +822,28 @@ async def release_owner_manual(request: Request):
         await release_owner(sender_id, "🔧 Manual release")
         return {"status": "released"}
     return {"error": "Thiếu sender_id"}
+
+
+# === 📊 BÁO CÁO DOANH THU (xem/gửi thủ công) ===
+@app.get("/report")
+async def get_report(date: str = None):
+    """Xem thống kê 1 ngày dạng JSON. Không truyền date = hôm nay. Format: ?date=2026-08-30"""
+    day = date or today_str()
+    orders = DAILY_ORDERS.get(day, [])
+    return {
+        "date": day,
+        "total_orders": len(orders),
+        "total_revenue": sum(o["price"] for o in orders),
+        "orders": orders,
+    }
+
+
+@app.post("/report/send")
+async def send_report_now(date: str = None):
+    """Gửi báo cáo doanh thu vào Telegram ngay lập tức (dùng để test hoặc gửi lại thủ công)."""
+    day = date or today_str()
+    await send_daily_report(day)
+    return {"status": "sent", "date": day}
 
 
 # === CHECK STATUS ===
